@@ -72,37 +72,69 @@ function Add-KzSummary {
 }
 
 function Set-KzLocalUser {
-    <# Creates the local user or resets its password. Uses ADSI (WinNT provider) instead of the LocalAccounts cmdlets:
-       those run through a compatibility layer in PowerShell 7 and also apply a display-name check to the password.
-       Falls back to net.exe. Returns 'created' or 'updated'; throws with BOTH error messages when everything fails. #>
+    <# Creates the local user or resets its password with the standard LocalAccounts cmdlets (New-LocalUser /
+       Set-LocalUser). They are run inside Windows PowerShell 5.1 (powershell.exe): in PowerShell 7 that module only works
+       through a compatibility layer, which is where the original failures came from. The password travels in an
+       environment variable of the child process (never on a command line). No -FullName is set, so Windows does not apply
+       its display-name check to the password.
+       Fallbacks: net.exe, then ADSI. Returns 'created' or 'updated'; throws with ALL error messages if everything fails. #>
     param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Password)
 
-    $adsiError = $null
+    $errors = @()
+
+    # 1) New-LocalUser / Set-LocalUser in Windows PowerShell 5.1
+    $child = @'
+$ErrorActionPreference = 'Stop'
+$secure = ConvertTo-SecureString $env:KZ_NEWPW -AsPlainText -Force
+if (Get-LocalUser -Name $env:KZ_NEWUSER -ErrorAction SilentlyContinue) {
+    Set-LocalUser -Name $env:KZ_NEWUSER -Password $secure
+    Enable-LocalUser -Name $env:KZ_NEWUSER -ErrorAction SilentlyContinue
+    Write-Output 'updated'
+} else {
+    New-LocalUser -Name $env:KZ_NEWUSER -Password $secure -PasswordNeverExpires -AccountNeverExpires -Description 'Kazama RDP' | Out-Null
+    Write-Output 'created'
+}
+'@
+    try {
+        $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child))
+        $env:KZ_NEWUSER = $Name
+        $env:KZ_NEWPW = $Password
+        $out = (& $psExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded 2>&1 | Out-String).Trim()
+        $code = $LASTEXITCODE
+        if ($code -eq 0 -and $out -match '(created|updated)\s*$') { return $Matches[1] }
+        $errors += "New-LocalUser (exit $code): " + (($out -replace '\s+', ' ').Trim())
+    } catch {
+        $errors += "New-LocalUser: $($_.Exception.GetType().Name): $($_.Exception.Message)"
+    } finally {
+        Remove-Item Env:\KZ_NEWUSER, Env:\KZ_NEWPW -ErrorAction SilentlyContinue
+    }
+
+    # 2) net.exe
+    $null = & net.exe user $Name 2>&1
+    if ($LASTEXITCODE -eq 0) { $state = 'updated'; $netOut = & net.exe user $Name $Password 2>&1 | Out-String }
+    else { $state = 'created'; $netOut = & net.exe user $Name $Password /add /y 2>&1 | Out-String }
+    if ($LASTEXITCODE -eq 0) { return $state }
+    $errors += 'net user: ' + (($netOut -replace '\s+', ' ').Trim())
+
+    # 3) ADSI (WinNT provider)
     try {
         $computer = [ADSI]"WinNT://$env:COMPUTERNAME,computer"
         $existing = @($computer.Children | Where-Object { $_.SchemaClassName -eq 'User' -and $_.Name -eq $Name })
         if ($existing.Count -gt 0) { $user = $existing[0]; $state = 'updated' }
         else { $user = $computer.Create('User', $Name); $state = 'created' }
-
         $user.SetPassword($Password)
         $user.SetInfo()
         $flags = [int]$user.UserFlags.Value
-        $user.Put('UserFlags', (($flags -bor 0x10000) -band (-bnot 0x2)))   # password never expires, account enabled
-        $user.Put('Description', 'Kazama RDP')
-        $user.Put('PasswordExpired', 0)                                       # never force a change at first logon (NLA would reject it)
+        $user.Put('UserFlags', (($flags -bor 0x10000) -band (-bnot 0x2)))
+        $user.Put('PasswordExpired', 0)
         $user.SetInfo()
         return $state
     } catch {
-        $adsiError = '{0} (0x{1:X8}): {2}' -f $_.Exception.GetType().Name, $_.Exception.HResult, $_.Exception.Message
+        $errors += 'ADSI: {0} (0x{1:X8}): {2}' -f $_.Exception.GetType().Name, $_.Exception.HResult, $_.Exception.Message
     }
 
-    $netError = $null
-    $null = & net.exe user $Name 2>&1
-    if ($LASTEXITCODE -eq 0) { $state = 'updated'; $out = & net.exe user $Name $Password 2>&1 | Out-String }
-    else { $state = 'created'; $out = & net.exe user $Name $Password /add /y 2>&1 | Out-String }
-    if ($LASTEXITCODE -eq 0) { return $state }
-    $netError = ($out -replace '\s+', ' ').Trim()
-    throw "ADSI: $adsiError | net user: $netError"
+    throw ($errors -join ' | ')
 }
 
 function Add-KzLocalGroupMember {
