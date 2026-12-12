@@ -26,6 +26,10 @@ on:
         description: "Booster deep/max: also run DISM component cleanup and clear event logs (slow, small gain)"
         type: boolean
         default: false
+      boost_max_minutes:
+        description: "Storage Booster time limit in minutes (steps that would start later are skipped; 0 = unlimited)"
+        type: string
+        default: "20"
       keep:
         description: "Apps to KEEP in max mode (comma separated ids, see windows/kazama-catalog.psd1). Chrome is always kept."
         type: string
@@ -86,14 +90,14 @@ jobs:
       KZ_KEEP: ${{ inputs.keep }}
       KZ_RDP_NLA: ${{ inputs.nla }}
       KZ_SLOW_CLEANUP: ${{ inputs.slow_cleanup }}
+      KZ_BOOST_MAX_MINUTES: ${{ inputs.boost_max_minutes }}
       KZ_SAVE_FILES: ${{ inputs.save_files }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Storage Booster
-        if: inputs.boost != 'off'
-        run: ./windows/kazama-booster.ps1 -Mode '${{ inputs.boost }}' -Language '${{ inputs.language }}' -Keep "$env:KZ_KEEP" -Quiet -NoPause
+      - name: Start timer
+        run: Add-Content -Path $env:GITHUB_ENV -Value "KZ_STARTED_AT=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
 
       - name: Set up RDP
         env:
@@ -125,6 +129,12 @@ jobs:
         env:
           KZ_HOST: ${{ steps.tailscale.outputs.host }}
         run: ./scripts/diagnose-rdp.ps1
+
+      # The connection is ready BEFORE the booster starts, so you can already connect while it cleans up.
+      # The session timer keeps running; the booster never runs longer than boost_max_minutes.
+      - name: Storage Booster (runs while you are connected)
+        if: inputs.boost != 'off'
+        run: ./windows/kazama-booster.ps1 -Mode '${{ inputs.boost }}' -Language '${{ inputs.language }}' -Keep "$env:KZ_KEEP" -Quiet -NoPause
 
       - name: Keep session alive
         run: ./scripts/keepalive.ps1
