@@ -24,6 +24,7 @@ param(
     [ValidateSet('safe', 'deep', 'max')][string]$Mode = 'safe',
     [ValidateSet('en', 'id', '')][string]$Language = '',
     [string]$Keep = '',
+    [int]$MaxMinutes = -1,
     [switch]$Quiet,
     [switch]$NoPause
 )
@@ -52,11 +53,22 @@ $keepRaw = if ($Keep) { $Keep } elseif ($env:KZ_KEEP) { $env:KZ_KEEP } elseif (G
 $script:KeepList = @(($keepRaw -split '[,\s]+') | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() })
 function T([string]$En, [string]$Id) { if ($script:Lang -eq 'id') { $Id } else { $En } }
 
+# ---- time budget ------------------------------------------------------------
+# The booster never runs longer than this: steps that would start after the deadline are skipped (and listed).
+# -MaxMinutes / KZ_BOOST_MAX_MINUTES; default 20; 0 = unlimited.
+$limit = if ($MaxMinutes -ge 0) { $MaxMinutes } elseif ($env:KZ_BOOST_MAX_MINUTES -match '^\d+$') { [int]$env:KZ_BOOST_MAX_MINUTES } else { 20 }
+$script:Deadline = if ($limit -gt 0) { (Get-Date).AddMinutes($limit) } else { $null }
+$script:Skipped = @()
+function Get-RemainingSeconds([int]$Max) {
+    if (-not $script:Deadline) { return $Max }
+    [int][Math]::Min($Max, [Math]::Max(30, ($script:Deadline - (Get-Date)).TotalSeconds))
+}
+
 # ---- elevate ----------------------------------------------------------------
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $isAdmin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    $relaunch = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Mode', $Mode, '-Language', $script:Lang, '-Keep', ($script:KeepList -join ','))
+    $relaunch = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Mode', $Mode, '-Language', $script:Lang, '-Keep', ($script:KeepList -join ','), '-MaxMinutes', "$limit")
     if ($Quiet) { $relaunch += '-Quiet' }
     if ($NoPause) { $relaunch += '-NoPause' }
     Start-Process -FilePath 'powershell.exe' -ArgumentList $relaunch -Verb RunAs
@@ -140,6 +152,11 @@ $script:Results = @()
 $script:Diag = @()
 function Invoke-Step([string]$En, [string]$Id, [scriptblock]$Action) {
     $name = T $En $Id
+    if ($script:Deadline -and (Get-Date) -ge $script:Deadline) {
+        $script:Skipped += $name
+        if (-not $Quiet) { Write-Host ('  - {0} ... {1}' -f $name, (T 'skipped (time limit)' 'dilewati (batas waktu)')) -ForegroundColor Yellow }
+        return
+    }
     $before = Get-FreeBytes
     $clock = [Diagnostics.Stopwatch]::StartNew()
     if (-not $Quiet) { Write-Host ('  * {0} ...' -f $name) -NoNewline }
@@ -256,7 +273,29 @@ function Invoke-CatalogRemoval($App) {
             Get-UninstallEntries | Where-Object { $_.DisplayName -like $pattern } | ForEach-Object { Invoke-UninstallEntry $_ }
         }
     }
-    if ($edgeOk) { foreach ($f in @($App.Folders)) { if ($f) { Remove-Tree $f } } }
+    if ($edgeOk) { foreach ($f in @($App.Folders)) { if ($f) { Remove-Tree $f (Get-RemainingSeconds 900) } } }
+}
+
+# ---- scanners: pause while deleting ------------------------------------------
+# Defender real-time scanning and Search indexing inspect every file that is deleted; pausing them makes the
+# big clean-ups several times faster. Both are restored at the end (also when the script fails).
+$script:RestoreDefender = $false
+$script:RestoreSearch = $false
+function Suspend-Scanners {
+    $pref = Get-MpPreference -ErrorAction SilentlyContinue
+    if ($pref -and -not $pref.DisableRealtimeMonitoring) {
+        Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+        $script:RestoreDefender = $true
+    }
+    $search = Get-Service -Name 'WSearch' -ErrorAction SilentlyContinue
+    if ($search -and $search.Status -eq 'Running') {
+        Stop-Service -Name 'WSearch' -Force -ErrorAction SilentlyContinue
+        $script:RestoreSearch = $true
+    }
+}
+function Resume-Scanners {
+    if ($script:RestoreDefender) { Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue }
+    if ($script:RestoreSearch) { Start-Service -Name 'WSearch' -ErrorAction SilentlyContinue }
 }
 
 # ---- start ------------------------------------------------------------------
@@ -274,6 +313,8 @@ if (-not $Quiet) {
 }
 
 # ---- safe steps -------------------------------------------------------------
+if ($Mode -in 'deep', 'max') { Suspend-Scanners }
+try {
 Invoke-Step 'Temporary files' 'File sementara' {
     Remove-Contents 'C:\Windows\Temp\*'
     Remove-Contents 'C:\Windows\Minidump\*'
@@ -387,12 +428,17 @@ if ($env:GITHUB_ACTIONS -ne 'true') {
     }
 }
 
+} finally {
+    Resume-Scanners
+}
+
 # ---- report -----------------------------------------------------------------
 $endFree = Get-FreeBytes
 $gained = [Math]::Max(0, $endFree - $startFree)
 $line = '{0}: {1}  ->  {2}  (+{3})' -f (T 'Free space' 'Ruang kosong'), (Format-Size $startFree), (Format-Size $endFree), (Format-Size $gained)
 
 "$(Get-Date -Format s)  [$Mode]  $line" | Add-Content -Path $log -ErrorAction SilentlyContinue
+foreach ($skipped in $script:Skipped) { "$(Get-Date -Format s)  [skipped] $skipped" | Add-Content -Path $log -ErrorAction SilentlyContinue }
 foreach ($d in $script:Diag) {
     "$(Get-Date -Format s)  [diag] $($d.Step): $($d.Count) message(s) - $($d.First)" | Add-Content -Path $log -ErrorAction SilentlyContinue
 }
@@ -411,6 +457,9 @@ if ($env:GITHUB_STEP_SUMMARY) {
 $rows
 
 "@
+    if ($script:Skipped.Count -gt 0) {
+        Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value ("`n**Skipped because of the time limit ($limit min):** " + ($script:Skipped -join ', ') + "`n")
+    }
     if ($diagRows) {
         Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value @"
 
@@ -428,6 +477,9 @@ $diagRows
 
 if ($Quiet) {
     Write-Host "[kazama] $line"
+    if ($script:Skipped.Count -gt 0) {
+        Write-Host ("::notice::[kazama] " + (T "$($script:Skipped.Count) step(s) skipped because of the $limit-minute time limit (raise boost_max_minutes to run them)." "$($script:Skipped.Count) langkah dilewati karena batas waktu $limit menit (naikkan boost_max_minutes untuk menjalankannya)."))
+    }
     if ($script:Diag.Count -gt 0) {
         Write-Host ("::notice::[kazama] " + (T "$($script:Diag.Count) booster step(s) reported non-fatal messages - details in the job summary and C:\Kazama\booster.log" "$($script:Diag.Count) langkah booster melaporkan pesan non-fatal - detail ada di job summary dan C:\Kazama\booster.log"))
     }
