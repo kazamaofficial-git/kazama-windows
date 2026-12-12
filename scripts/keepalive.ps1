@@ -2,7 +2,8 @@
 # Kazama Windows - keep the session alive (GitHub Actions mode)
 # Developer  : @kazamaofficial-git
 # ============================================================
-# Reads : KZ_DURATION (minutes, 10-345), KZ_IDLE (minutes, 0 = never stop on idle)
+# Reads : KZ_DURATION (minutes, 10-345, counted from the start of the job when KZ_STARTED_AT is set),
+#         KZ_IDLE (minutes, 0 = never stop on idle), KZ_STARTED_AT (unix seconds, set by the workflow)
 # Ends when: the time limit is reached, nobody has been connected for KZ_IDLE minutes,
 #            or the file C:\kazama\STOP exists. Cancelling the workflow run also works.
 [CmdletBinding()]
@@ -24,11 +25,22 @@ Remove-Item $stopFile -Force -ErrorAction SilentlyContinue
 
 $start = Get-Date
 $deadline = $start.AddMinutes($duration)
+if ($env:KZ_STARTED_AT -match '^\d+$') {
+    # The booster now runs AFTER the connection is ready, so count the session from the job start - but always give
+    # at least 10 minutes from now, and never pass the 360-minute hard limit of the workflow (350 with a safety margin).
+    $jobStart = [DateTimeOffset]::FromUnixTimeSeconds([int64]$env:KZ_STARTED_AT).LocalDateTime
+    $byJobStart = $jobStart.AddMinutes($duration)
+    $floor = $start.AddMinutes(10)
+    $deadline = if ($byJobStart -gt $floor) { $byJobStart } else { $floor }
+    $cap = $jobStart.AddMinutes(350)
+    if ($deadline -gt $cap) { $deadline = $cap }
+}
+$remainingMinutes = [Math]::Max(0, [int]($deadline - $start).TotalMinutes)
 $lastActive = $start
 $lastLog = $start.AddMinutes(-10)
 
-Write-KzInfo "Session running for up to $duration min (idle stop: $idleMax min)" `
-             "Sesi berjalan hingga $duration menit (stop saat idle: $idleMax menit)"
+Write-KzInfo "Session running for about $remainingMinutes more min (idle stop: $idleMax min)" `
+             "Sesi berjalan sekitar $remainingMinutes menit lagi (stop saat idle: $idleMax menit)"
 
 while ($true) {
     $now = Get-Date
