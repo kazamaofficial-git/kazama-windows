@@ -6,8 +6,8 @@
 # ============================================================
 # Defines i18n (English / Indonesian) and logging helpers only.
 
+# shellcheck disable=SC2034
 KZ_AUTHOR="@kazamaofficial-git"
-KZ_REPO_URL="https://github.com/kazamaofficial-git/kazama-windows"
 
 # APP_LANG: "en" (default) or "id".
 case "${APP_LANG:-en}" in
