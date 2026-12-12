@@ -14,7 +14,7 @@
 #   6. prints connection info, then hands over to the upstream entrypoint
 set -Eeuo pipefail
 
-# shellcheck source=../lib/kazama/common.sh
+# shellcheck source=rootfs/usr/local/lib/kazama/common.sh
 . /usr/local/lib/kazama/common.sh
 
 readonly UPSTREAM_ENTRY="${KZ_UPSTREAM_ENTRY:-/run/entry.sh}"
@@ -143,12 +143,12 @@ write_oem_config() {
 # 5. Tailscale (optional) — private RDP without a public TCP Proxy
 # ---------------------------------------------------------------
 start_tailscale() {
-  local sock=/var/run/tailscale/tailscaled.sock host=${TAILSCALE_HOSTNAME:-kazama-windows} ip='' i
+  local sock=/var/run/tailscale/tailscaled.sock host=${TAILSCALE_HOSTNAME:-kazama-windows} ip=''
   install -d /var/run/tailscale
 
   # Userspace networking: no /dev/net/tun or NET_ADMIN needed (Railway has neither).
   tailscaled --tun=userspace-networking --state=mem: --socket="$sock" >/var/log/tailscaled.log 2>&1 &
-  for i in $(seq 1 30); do [[ -S $sock ]] && break; sleep 1; done
+  for _ in $(seq 1 30); do [[ -S $sock ]] && break; sleep 1; done
 
   if ! tailscale --socket="$sock" up --authkey="$TS_KEY" --hostname="$host" --accept-dns=false >/var/log/tailscale-up.log 2>&1; then
     kz_warn \
@@ -158,7 +158,7 @@ start_tailscale() {
   fi
 
   # The Windows VM answers on the container's eth0 address (passt user-mode networking).
-  for i in $(seq 1 60); do
+  for _ in $(seq 1 60); do
     ip="$(hostname -I 2>/dev/null | awk '{ print $1 }')"
     [[ -n $ip ]] && break
     sleep 2
@@ -180,7 +180,7 @@ start_tailscale() {
 # 6. Banner + connection info
 # ---------------------------------------------------------------
 print_banner() {
-  local rdp_addr web_addr
+  local rdp_addr web_addr ts_state
   if [[ -n ${RAILWAY_TCP_PROXY_DOMAIN:-} && -n ${RAILWAY_TCP_PROXY_PORT:-} ]]; then
     rdp_addr="${RAILWAY_TCP_PROXY_DOMAIN}:${RAILWAY_TCP_PROXY_PORT}"
   else
@@ -190,6 +190,11 @@ print_banner() {
     web_addr="https://${RAILWAY_PUBLIC_DOMAIN}"
   else
     web_addr="$(msg '(no public domain — good: RDP only)' '(tanpa domain publik — bagus: hanya RDP)')"
+  fi
+  if [[ -n $TS_KEY ]]; then
+    ts_state="$(msg 'ON (private RDP)' 'AKTIF (RDP privat)')"
+  else
+    ts_state="$(msg 'off' 'mati')"
   fi
 
   cat >&2 <<BANNER
@@ -210,7 +215,7 @@ print_banner() {
   Web viewer  : ${web_addr}
   Resources   : ${CPU_CORES} vCPU · ${RAM_SIZE} RAM · ${DISK_SIZE} disk
   Booster     : ${BOOSTER_LABEL}
-  Tailscale   : $([[ -n $TS_KEY ]] && msg 'ON (private RDP)' 'AKTIF (RDP privat)' || msg 'off' 'mati')
+  Tailscale   : ${ts_state}
   Acceleration: $([[ ${KVM:-Y} == N ]] && msg 'software (no KVM)' 'software (tanpa KVM)' || echo 'KVM')
 
 BANNER
